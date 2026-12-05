@@ -1,0 +1,49 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+.env
+data/uploads/
+data/rag_storage/
+outputs/
+logs/
+
+# Credentials
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Environment and cache
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Backups and experimental scripts
+backup*/
+_archived_backups/
+*_backup*.py
+*_before_*.py
+*_fast*.py
+*_optimized.py
+*_working.py
+*.bak
+*.backup
+*.zip
+*.log
+
+# Generated and confidential data
+outputs/
+data/
+uploads/
+rag_storage*/
+*.pdf
+*.dump
+
