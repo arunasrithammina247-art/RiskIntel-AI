@@ -46,4 +46,23 @@ uploads/
 rag_storage*/
 *.pdf
 *.dump
+# Additional local files and backups
+.venv_gpu/
+.streamlit - Copy/
+.streamlit - Copy (2)/
+output/
+rollback_verify/
+*_backup*
+*.backup
+*.bak
+app - Copy*.py
+*.multiformat_backup
+*.windows_backup
+*.grouping_backup
+*.universal_backup
+*.scoring_backup
+*.assessment_backup
+*.business_backup
+*.gpu_backup
+*.structured_index_backup
 

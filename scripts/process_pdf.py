@@ -1,5 +1,8 @@
 
 import asyncio
+import os
+import shutil
+from pathlib import Path
 
 from pipeline_config import PDF_PATH, PARSED_DIR
 from rag_pipeline import create_rag, MODEL_ERRORS
@@ -19,6 +22,21 @@ async def main():
 
     print("PDF:", PDF_PATH.name)
     print("Output directory:", PARSED_DIR)
+
+
+    gpu_scripts = Path(__file__).resolve().parent.parent / ".venv_gpu" / "Scripts"
+    gpu_mineru = gpu_scripts / "mineru.exe"
+
+    if gpu_mineru.is_file():
+        os.environ["PATH"] = str(gpu_scripts) + os.pathsep + os.environ.get("PATH", "")
+        os.environ["MINERU_DEVICE_MODE"] = "cuda"
+        os.environ["MINERU_FORMULA_ENABLE"] = "false"
+        os.environ["MINERU_TABLE_ENABLE"] = "true"
+
+        print("[CONFIG] GPU MinerU:", shutil.which("mineru"), flush=True)
+    else:
+        os.environ["MINERU_DEVICE_MODE"] = "cpu"
+        print("[CONFIG] CPU MinerU fallback", flush=True)
 
     rag, light_rag = await create_rag()
 

@@ -34,12 +34,39 @@ from postgres_storage import (
 from risk_scoring import calculate_priorities
 
 
-client = OpenAI(
-    base_url=os.environ["LLM_BASE_URL"],
-    api_key=os.environ["LLM_API_KEY"],
-    timeout=900,
-    max_retries=0
-)
+LLM_PROVIDER = os.getenv(
+    "LLM_PROVIDER", "local"
+).strip().lower()
+
+if LLM_PROVIDER == "gemini":
+    from vertex_client import VertexClient, model_for
+    PRIORITY_MODEL = model_for("priority")
+    PRIORITY_OPTIONS = {}
+    client = VertexClient()
+
+elif LLM_PROVIDER == "local":
+    PRIORITY_MODEL = os.environ["LLM_MODEL"]
+    PRIORITY_BASE_URL = os.environ["LLM_BASE_URL"]
+    PRIORITY_API_KEY = os.environ["LLM_API_KEY"]
+
+    PRIORITY_OPTIONS = {
+        "extra_body": {"reasoning_effort": "none"}
+    }
+
+else:
+    raise ValueError("Unsupported provider: " + LLM_PROVIDER)
+
+if LLM_PROVIDER == "local":
+    client = OpenAI(
+        base_url=PRIORITY_BASE_URL,
+        api_key=PRIORITY_API_KEY,
+        timeout=900,
+        max_retries=0
+    )
+
+print("[CONFIG] Priority provider:", LLM_PROVIDER)
+print("[CONFIG] Priority model:", PRIORITY_MODEL)
+
 
 
 # STEP 1: Get current document ID
@@ -217,15 +244,14 @@ def prepare_input(
 def assess_vulnerabilities(input_data):
 
     print(
-        "Sending all vulnerabilities "
-        "to Gemma 4...",
+        f"Sending all vulnerabilities to {PRIORITY_MODEL}...",
         flush=True
     )
 
     start = time.perf_counter()
     response = client.chat.completions.create(
 
-        model=os.environ["LLM_MODEL"],
+        model=PRIORITY_MODEL,
 
         messages=[
             {
@@ -242,11 +268,11 @@ def assess_vulnerabilities(input_data):
             }
         ],
 
-        temperature=0.1,
+        temperature=0.0,
 
         max_tokens=6000
 
-    , extra_body={"reasoning_effort": "none"})
+    , **PRIORITY_OPTIONS)
 
     usage = response.usage
     print(f"[PERFORMANCE] Priority AI: {time.perf_counter()-start:.2f}s | "
@@ -258,7 +284,7 @@ def assess_vulnerabilities(input_data):
     if choice.finish_reason == "length":
 
         raise ValueError(
-            "Gemma output exceeded token limit"
+            "Model output exceeded token limit"
         )
 
     result = choice.message.content
@@ -266,7 +292,7 @@ def assess_vulnerabilities(input_data):
     if not result:
 
         raise ValueError(
-            "Empty Gemma response"
+            "Empty model response"
         )
 
     result = result.strip()
@@ -535,9 +561,131 @@ def main():
 
     # Single final Gemma assessment
 
-    assessment = assess_vulnerabilities(
-        input_data
+
+
+    # PRIORITY_ASSESSMENT_CACHE
+    # INDEPENDENT_BUSINESS_ASSESSMENT
+
+    import hashlib
+    from pdf_cache import atomic_json
+
+    cache_dir = ROOT / "outputs" / "priority_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    def cached_assessment(payload):
+
+        cache_input = {
+            "input": payload,
+            "provider": LLM_PROVIDER,
+            "model": PRIORITY_MODEL,
+            "prompt": PRIORITIZATION_SYSTEM_PROMPT,
+            "temperature": 0.0,
+            "version": 1
+        }
+
+        fingerprint = hashlib.sha256(
+            json.dumps(
+                cache_input,
+                sort_keys=True,
+                ensure_ascii=False
+            ).encode("utf-8")
+        ).hexdigest()
+
+        cache_file = cache_dir / (fingerprint + ".json")
+
+        if cache_file.exists():
+
+            result = json.loads(
+                cache_file.read_text(encoding="utf-8")
+            )
+
+            print("[CACHE HIT] Reusing saved assessment")
+
+        else:
+
+            result = assess_vulnerabilities(payload)
+
+            checked = validate_assessment(
+                result, vulnerabilities
+            )
+
+            calculate_priorities(
+                checked,
+                payload.get("business_context")
+            )
+
+            atomic_json(cache_file, result)
+
+            print("[CACHE SAVED] Assessment stored")
+
+        checked = validate_assessment(
+            result, vulnerabilities
+        )
+
+        calculate_priorities(
+            checked,
+            payload.get("business_context")
+        )
+
+        return result
+
+    # Preserve technical baseline independently.
+
+    technical_input = prepare_input(
+        vulnerabilities,
+        None
     )
+
+    technical_assessment = cached_assessment(
+        technical_input
+    )
+
+    assessment = json.loads(
+        json.dumps(technical_assessment)
+    )
+
+    for item in assessment["priorities"]:
+        item["business_impact"] = None
+
+    # Apply only the contextual business factor.
+
+    if business_context and str(business_context).strip():
+
+        contextual_assessment = cached_assessment(
+            input_data
+        )
+
+        business_records = {
+            int(item["index_number"]): item
+            for item in contextual_assessment["priorities"]
+        }
+
+        for item in assessment["priorities"]:
+
+            contextual = business_records[
+                int(item["index_number"])
+            ]
+
+            item["business_impact"] = contextual.get(
+                "business_impact"
+            )
+
+            if item["business_impact"] is not None:
+
+                item["justification"] += (
+                    " Context assessment: "
+                    + contextual["justification"]
+                )
+
+        assessment["business_context_used"] = True
+
+        print("[PASS] Independent business impact applied")
+
+    else:
+
+        assessment["business_context_used"] = False
+
+    print("[PASS] Technical baseline preserved")
 
     raw_file = (
         OUTPUTS / "raw_prioritization.json"
@@ -567,6 +715,38 @@ def main():
     )
 
     # Calculate risk scores and rankings
+
+
+    # SOURCE_CVSS_ENFORCEMENT
+    import math
+
+    source_records = {
+        int(v["index_number"]): v
+        for v in vulnerabilities
+    }
+
+    anchored = 0
+
+    for item in priorities:
+
+        original = source_records[int(item["index_number"])]
+        cvss = original.get("cvss_score")
+
+        if cvss is not None:
+
+            score = float(cvss)
+
+            if not math.isfinite(score) or not 0 <= score <= 10:
+                raise ValueError("Invalid source CVSS score")
+
+            item["technical_severity"] = score
+
+            anchored += 1
+
+        if not business_context:
+            item["business_impact"] = None
+
+    print(f"[PASS] Source CVSS anchored: {anchored}/{len(priorities)}")
 
     verified = calculate_priorities(
         priorities,

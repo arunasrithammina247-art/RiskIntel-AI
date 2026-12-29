@@ -10,7 +10,7 @@ from contextlib import contextmanager
 ROOT = Path(__file__).resolve().parents[1]
 CACHE_DIR = ROOT / 'outputs' / 'cache'
 REPORTS = ROOT / 'outputs' / 'reports'
-CACHE_VERSION = 'v3-stage-cache'
+CACHE_VERSION = 'v4-optional-search-local-graph'
 MAX_AGE = 24 * 3600
 
 def calculate_pdf_hash(path):
@@ -26,7 +26,31 @@ def atomic_json(path, data):
     temp = path.with_name(path.name + '.' + uuid.uuid4().hex + '.tmp')
     try:
         temp.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
-        os.replace(temp, path)
+
+        # WINDOWS_ATOMIC_RETRY
+        import time
+
+        for attempt in range(10):
+            try:
+                os.replace(temp, path)
+                break
+            except OSError as error:
+                retryable = (
+                    isinstance(error, PermissionError)
+                    or getattr(error, "winerror", None) in (5, 32, 33)
+                )
+
+                if not retryable or attempt == 9:
+                    raise
+
+                delay = min(0.25 * (2 ** attempt), 2.0)
+
+                print(
+                    f"[RETRY] Cache file locked; attempt {attempt + 1}/10",
+                    flush=True
+                )
+
+                time.sleep(delay)
     finally:
         temp.unlink(missing_ok=True)
 
@@ -34,10 +58,10 @@ def atomic_json(path, data):
 # UI change, or downstream change must not change the identity of an analysis.
 STAGES = ('rag', 'extraction', 'enrichment', 'priority', 'pdf')
 STAGE_FILES = {
-    'rag': ('scripts/rag_pipeline.py', 'scripts/process_pdf.py'),
-    'extraction': ('scripts/extract_vulnerabilities.py', 'scripts/validate_extraction.py',
-                   'scripts/finalize_extraction.py', 'prompts/extraction_prompt.py'),
-    'enrichment': ('scripts/enrich_vulnerabilities.py', 'scripts/searxng_client.py',
+    'rag': ('scripts/rag_pipeline.py', 'scripts/process_pdf.py', 'scripts/index_structured.py'),
+    'extraction': ('scripts/process_structured.py', 'scripts/extract_vulnerabilities.py', 'scripts/validate_extraction.py',
+                   'scripts/finalize_extraction.py', 'scripts/finding_groups.py', 'scripts/universal_discovery.py', 'prompts/discovery_prompt.py', 'prompts/extraction_prompt.py'),
+    'enrichment': ('scripts/assessment_standards.py', 'prompts/assessment_standards_prompt.py', 'scripts/enrich_vulnerabilities.py', 'scripts/searxng_client.py',
                    'scripts/postgres_storage.py', 'scripts/validate_extraction.py',
                    'prompts/summary_prompt.py', 'prompts/enrichment_prompt.py'),
     'priority': ('scripts/prioritize_vulnerabilities.py', 'scripts/risk_scoring.py',
@@ -48,7 +72,7 @@ STAGE_OUTPUTS = {
     # Parsed directories and RAG storage are preserved by the RAG attempt logic.
     'rag': (),
     'extraction': ('extraction_pages.json', 'vulnerabilities.json', 'vulnerabilities_partial.json',
-                   'vulnerabilities_retry.json', 'vulnerabilities_retry_partial.json'),
+                   'vulnerabilities_retry.json', 'vulnerabilities_retry_partial.json', 'extraction_findings.json', 'discovery_manifest.json', 'structured_index.json'),
     'enrichment': ('enrichment_progress.json', 'enriched_vulnerabilities.json',
                    'enriched_vulnerabilities_partial.json'),
     'priority': ('raw_prioritization.json', 'final_priorities.json'),
@@ -70,8 +94,7 @@ def get_stage_fingerprints(rag_mode='legacy'):
     llm = ('LLM_MODEL', 'LLM_BASE_URL', 'RISK_MODEL_PROFILE')
     database = ('POSTGRES_HOST', 'POSTGRES_PORT', 'POSTGRES_DB', 'POSTGRES_USER')
     search = ('SEARXNG_URL', 'SEARXNG_BASE_URL', 'SEARXNG_MAX_RESULTS', 'SEARXNG_TIMEOUT')
-    rag = llm + ('EMBEDDING_MODEL', 'EMBEDDING_DIM', 'RAG_PARSER', 'QDRANT_URL',
-                 'NEO4J_URI', 'NEO4J_USERNAME', 'NEO4J_DATABASE')
+    rag = llm + ('EMBEDDING_MODEL', 'EMBEDDING_DIM', 'RAG_PARSER', 'QDRANT_URL')
     rag += tuple(sorted(k for k in config if k.startswith(('LIGHTRAG_', 'RAGANYTHING_', 'MINERU_'))))
     fields = {'rag': rag, 'extraction': llm, 'enrichment': llm + database + search,
               'priority': llm + database, 'pdf': ()}

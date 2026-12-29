@@ -56,9 +56,13 @@ async def openai_complete_if_cache(*args, **kwargs):
                            for m in messages) else "text"
 
     try:
-        result = await _original_openai_complete(
-            *args, **kwargs
-        )
+        if LLM_PROVIDER == "gemini":
+            from vertex_client import rag_complete
+            kwargs.pop("base_url", None)
+            kwargs.pop("api_key", None)
+            result = await rag_complete(*args, **kwargs)
+        else:
+            result = await _original_openai_complete(*args, **kwargs)
 
         elapsed = time.perf_counter() - start
 
@@ -84,10 +88,31 @@ from lightrag.utils import EmbeddingFunc
 from openai import AsyncOpenAI
 
 
-BASE_URL = os.environ["LLM_BASE_URL"]
-API_KEY = os.environ["LLM_API_KEY"]
-LLM_MODEL = os.environ["LLM_MODEL"]
-EMBEDDING_MODEL = os.environ["EMBEDDING_MODEL"]
+# In Vertex mode neither LM Studio nor its API key is required.
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "local").strip().lower()
+
+if LLM_PROVIDER == "gemini":
+    from vertex_client import model_for, embedding_model, embed_texts
+    INFERENCE_MODEL = model_for()
+    EMBEDDING_MODEL = embedding_model()
+    INFERENCE_BASE_URL = None
+    INFERENCE_API_KEY = None
+    INFERENCE_EXTRA = {}
+
+elif LLM_PROVIDER == "local":
+    BASE_URL = os.environ["LLM_BASE_URL"]
+    API_KEY = os.environ["LLM_API_KEY"]
+    LLM_MODEL = os.environ["LLM_MODEL"]
+    EMBEDDING_MODEL = os.environ["EMBEDDING_MODEL"]
+    INFERENCE_MODEL = LLM_MODEL
+    INFERENCE_BASE_URL = BASE_URL
+    INFERENCE_API_KEY = API_KEY
+    INFERENCE_EXTRA = {
+        "extra_body": {"reasoning_effort": "none"}
+    }
+
+else:
+    raise ValueError("Unsupported LLM provider: " + LLM_PROVIDER)
 
 WORKING_DIR = RAG_WORKING_DIR
 WORKING_DIR.mkdir(parents=True, exist_ok=True)
@@ -101,14 +126,14 @@ async def _llm_model_func(
     **kwargs
 ):
     return await openai_complete_if_cache(
-        LLM_MODEL,
+        INFERENCE_MODEL,
         prompt,
         system_prompt=system_prompt,
         history_messages=history_messages or [],
-        base_url=BASE_URL,
-        api_key=API_KEY,
+        base_url=INFERENCE_BASE_URL,
+        api_key=INFERENCE_API_KEY,
         **kwargs
-    , extra_body={"reasoning_effort": "none"})
+    , **INFERENCE_EXTRA)
 
 
 # Gemma 4 vision model
@@ -122,13 +147,13 @@ async def _vision_model_func(
 ):
     if messages:
         return await openai_complete_if_cache(
-            LLM_MODEL,
+            INFERENCE_MODEL,
             "",
             messages=messages,
-            base_url=BASE_URL,
-            api_key=API_KEY,
+            base_url=INFERENCE_BASE_URL,
+            api_key=INFERENCE_API_KEY,
             **kwargs
-        , extra_body={"reasoning_effort": "none"})
+        , **INFERENCE_EXTRA)
 
     if image_data:
         content = [
@@ -162,13 +187,13 @@ async def _vision_model_func(
         })
 
         return await openai_complete_if_cache(
-            LLM_MODEL,
+            INFERENCE_MODEL,
             "",
             messages=vision_messages,
-            base_url=BASE_URL,
-            api_key=API_KEY,
+            base_url=INFERENCE_BASE_URL,
+            api_key=INFERENCE_API_KEY,
             **kwargs
-        , extra_body={"reasoning_effort": "none"})
+        , **INFERENCE_EXTRA)
 
     return await _llm_model_func(
         prompt,
@@ -188,20 +213,20 @@ async def _guarded(func, *args, exclusive=False, **kwargs):
     acquired = 0
     try:
         async with _admission_lock:
-            slots = 3 if exclusive else 1
+            slots = 3 if exclusive and os.getenv("LLM_PROVIDER", "local").lower() != "gemini" else 1
             for _ in range(slots):
                 await _model_lock.acquire()
                 acquired += 1
 
         if MODEL_ERRORS:
             raise RuntimeError(
-                "Gemma circuit breaker: previous request failed"
+                "AI model circuit breaker: previous request failed"
             )
 
         result = await func(*args, **kwargs)
 
         if not isinstance(result, str) or not result.strip():
-            raise RuntimeError("Gemma returned an empty response")
+            raise RuntimeError("AI model returned an empty response")
 
         return result
 
@@ -248,6 +273,10 @@ async def vision_model_func(*args, **kwargs):
 async def embedding_model_func(texts):
     import time
     start = time.perf_counter()
+    if LLM_PROVIDER == "gemini":
+        vectors = await asyncio.to_thread(embed_texts, list(texts))
+        print(f"[PERFORMANCE] Vertex embeddings: {time.perf_counter()-start:.2f}s | {len(vectors)} vectors", flush=True)
+        return np.asarray(vectors, dtype=np.float32).reshape((-1, 768))
     async with AsyncOpenAI(
         base_url=BASE_URL,
         api_key=API_KEY,
@@ -410,7 +439,8 @@ async def create_rag():
     rag_mode = os.getenv("RISK_RAG_MODE", "legacy")
     if rag_mode not in ("legacy", "packed"):
         raise ValueError("Unsupported RAG extraction mode")
-    print(f"[CONFIG] RAG mode={rag_mode}; text workers=3; modal workers=3; images exclusive", flush=True)
+    image_mode = "parallel" if os.getenv("LLM_PROVIDER", "local").lower() == "gemini" else "exclusive"
+    print(f"[CONFIG] RAG mode={rag_mode}; text workers=3; modal workers=3; images {image_mode}", flush=True)
     if rag_mode == "packed":
         install_table_batching()
     config = RAGAnythingConfig(
@@ -431,14 +461,14 @@ async def create_rag():
 
         kv_storage="JsonKVStorage",
         vector_storage="QdrantVectorDBStorage",
-        graph_storage="Neo4JStorage",
+        graph_storage="NetworkXStorage",
         doc_status_storage="JsonDocStatusStorage",
 
         llm_model_func=llm_model_func,
 
         embedding_func=EmbeddingFunc(
             embedding_dim=768,
-            max_token_size=8192,
+            max_token_size=2048 if LLM_PROVIDER == "gemini" else 8192,
             model_name=EMBEDDING_MODEL,
             func=embedding_model_func
         ),
@@ -476,10 +506,11 @@ async def main():
         print("[PASS] RAG-Anything instance created")
 
         print("\nCONFIGURATION")
-        print("LLM:", LLM_MODEL)
+        print("LLM provider:", LLM_PROVIDER)
+        print("LLM:", INFERENCE_MODEL)
         print("Embedding:", EMBEDDING_MODEL)
         print("Vector database: Qdrant")
-        print("Graph database: Neo4j")
+        print("Internal graph storage: local NetworkX (no separate database)")
         print(f"Workspace: {RAG_WORKSPACE}")
         print("\nRAG INITIALIZATION SUCCESSFUL")
 

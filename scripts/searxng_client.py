@@ -3,7 +3,7 @@ import os
 import json
 
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 from urllib.request import urlopen, Request
 from dotenv import load_dotenv
 
@@ -57,7 +57,12 @@ def search_vulnerability(query):
 
         link = item.get("url", "")
 
-        if not link.startswith(("https://", "http://")):
+        parsed = urlparse(link)
+
+        if parsed.scheme != "https":
+            continue
+
+        if not parsed.hostname or "." not in parsed.hostname:
             continue
 
         if link in seen_urls:

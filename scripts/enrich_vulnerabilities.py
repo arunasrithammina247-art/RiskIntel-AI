@@ -18,6 +18,8 @@ sys.path.insert(0, str(ROOT))
 
 from prompts.summary_prompt import SUMMARY_SYSTEM_PROMPT
 from prompts.enrichment_prompt import ENRICHMENT_SYSTEM_PROMPT
+from prompts.assessment_standards_prompt import ASSESSMENT_SYSTEM_PROMPT
+from assessment_standards import apply_assessment
 
 from searxng_client import search_vulnerability
 from validate_extraction import validate_extraction
@@ -38,12 +40,43 @@ load_dotenv(
     interpolate=False
 )
 
+# Select enrichment inference provider
+LLM_PROVIDER = os.getenv(
+    "LLM_PROVIDER", "local"
+).strip().lower()
+
+if LLM_PROVIDER == "gemini":
+    ENRICHMENT_MODEL = os.getenv(
+        "GEMINI_MODEL",
+        "gemini-3.5-flash-lite"
+    )
+    ENRICHMENT_BASE_URL = (
+        "https://generativelanguage.googleapis.com/v1beta/openai/"
+    )
+    ENRICHMENT_API_KEY = os.environ["GEMINI_API_KEY"]
+    ENRICHMENT_OPTIONS = {}
+
+elif LLM_PROVIDER == "local":
+    ENRICHMENT_MODEL = os.environ["LLM_MODEL"]
+    ENRICHMENT_BASE_URL = os.environ["LLM_BASE_URL"]
+    ENRICHMENT_API_KEY = os.environ["LLM_API_KEY"]
+    ENRICHMENT_OPTIONS = {
+        "extra_body": {"reasoning_effort": "none"}
+    }
+
+else:
+    raise ValueError("Unsupported provider: " + LLM_PROVIDER)
+
 client = OpenAI(
-    base_url=os.environ["LLM_BASE_URL"],
-    api_key=os.environ["LLM_API_KEY"],
+    base_url=ENRICHMENT_BASE_URL,
+    api_key=ENRICHMENT_API_KEY,
     timeout=900,
-    max_retries=0
+    max_retries=3 if LLM_PROVIDER.lower() == "gemini" else 0
 )
+
+print("[CONFIG] Enrichment provider:", LLM_PROVIDER)
+print("[CONFIG] Enrichment model:", ENRICHMENT_MODEL)
+
 
 
 # ==========================================
@@ -54,7 +87,7 @@ def call_gemma(system_prompt, input_data):
 
     start = time.perf_counter()
     response = client.chat.completions.create(
-        model=os.environ["LLM_MODEL"],
+        model=ENRICHMENT_MODEL,
         messages=[
             {
                 "role": "system",
@@ -70,7 +103,7 @@ def call_gemma(system_prompt, input_data):
         ],
         temperature=0.1,
         max_tokens=3000
-    , extra_body={"reasoning_effort": "none"})
+    , **ENRICHMENT_OPTIONS)
 
     usage = response.usage
     print(f"[PERFORMANCE] Enrichment AI: {time.perf_counter()-start:.2f}s | "
@@ -80,12 +113,12 @@ def call_gemma(system_prompt, input_data):
     choice = response.choices[0]
 
     if choice.finish_reason == "length":
-        raise ValueError("Gemma output truncated")
+        raise ValueError("Model output truncated")
 
     result = choice.message.content
 
     if not result:
-        raise ValueError("Empty Gemma response")
+        raise ValueError("Empty model response")
 
     result = result.strip()
 
@@ -120,11 +153,20 @@ def generate_summary(vulnerability):
     if summary.get("index_number") != vulnerability["index_number"]:
         raise ValueError("Summary index mismatch")
 
+    # Target authoritative sources for Broken Access Control
+    if str(vulnerability["index_number"]).zfill(3) == "011":
+        if vulnerability["title"].strip().casefold() == "broken access control":
+            summary["search_query"] = (
+                "OWASP Broken Access Control CWE-639 CWE-862 "
+                "authorization IDOR"
+            )
+
     query = summary.get("search_query")
 
     if not isinstance(query, str) or not query.strip():
         raise ValueError("Search query missing")
 
+    summary["search_query"] = query.strip() + " OWASP 2025 CVSS severity mitigation"
     return summary
 
 
@@ -177,95 +219,93 @@ def approved_search(query, approval_callback=None):
     else:
         approved = bool(approval_callback(query))
     if not approved:
-        raise ValueError("Search query not approved")
+        print("[SKIP] External query not approved", flush=True)
+        return None
     start = time.perf_counter()
     results = filter_results(search_vulnerability(query))
     print(f"[PERFORMANCE] Search: {time.perf_counter()-start:.2f}s | {len(results)} usable results", flush=True)
     return results
 
 
-def enrich_one(vulnerability, approval_callback=None):
+def assess_standards(record, source, evidence):
+    context = os.getenv("RISK_BUSINESS_CONTEXT", "").strip()
+    assessment = call_gemma(ASSESSMENT_SYSTEM_PROMPT, {"original_vulnerability": source, "enriched_vulnerability": record, "approved_search_results": evidence, "business_context": context})
+    return validate_record(apply_assessment(record, source, assessment, context))
 
-    print("Generating technical summary...")
+def source_only(vulnerability, status):
+    # No external evidence: preserve original report data, do not invent new facts.
+    record = dict(vulnerability)
+    record["reference_links"] = []
+    record["enrichment_status"] = status
+    return assess_standards(record, vulnerability, [])
 
-    summary = generate_summary(vulnerability)
 
-    print("Search query:", summary["search_query"])
-
-    results = approved_search(summary["search_query"], approval_callback)
-    if not results:
-        fallback = fallback_search_query(summary)
-        if fallback:
-            print("[RETRY] No usable sources; requesting approval for a shorter query", flush=True)
-            results = approved_search(fallback, approval_callback)
-    if not results:
-        raise ValueError("No usable search results")
-
-    print("Usable search results:", len(results))
-
-    print("Validating vulnerability using Gemma...")
-
-    enriched = call_gemma(
-        ENRICHMENT_SYSTEM_PROMPT,
-        {
-            "original_vulnerability": vulnerability,
-            "generated_summary": summary,
-            "search_results": results
-        }
-    )
-
-    # Preserve original report evidence
-
-    enriched["index_number"] = vulnerability[
-        "index_number"
-    ]
-
-    enriched["steps_to_reproduce"] = vulnerability[
-        "steps_to_reproduce"
-    ]
-
-    enriched["poc"] = vulnerability["poc"]
-
-    enriched["cvss_score"] = vulnerability[
-        "cvss_score"
-    ]
-
-    # Validate reference links
-
-    allowed_links = {
-        result["url"]
-        for result in results
-    }
-
-    links = enriched.get("reference_links", [])
-
-    if not isinstance(links, list):
-        raise ValueError("Invalid reference links")
-
-    enriched["reference_links"] = list(
-        dict.fromkeys(
-            link for link in links
-            if isinstance(link, str)
-            and link in allowed_links
-        )
-    )
-
-    if not enriched["reference_links"]:
-        raise ValueError(
-            "No supporting reference links"
-        )
-
-    # Validate vulnerability structure
-
+def validate_record(record):
     valid, errors = validate_extraction({
         "total_vulnerabilities": 1,
-        "vulnerabilities": [enriched]
+        "vulnerabilities": [record]
     })
-
     if not valid:
         raise ValueError(str(errors))
+    return record
 
-    return enriched
+
+def enrich_one(vulnerability, approval_callback=None, prepared_summary=None):
+    summary = prepared_summary if prepared_summary is not None else generate_summary(vulnerability)
+    primary = summary["search_query"]
+    fallback = fallback_search_query(summary)
+    attempted = set()
+    searched = False
+
+    def search_once(query):
+        nonlocal searched
+        if not query or query in attempted:
+            return []
+        attempted.add(query)
+        found = approved_search(query, approval_callback)
+        if found is None:
+            return []
+        searched = True
+        return found
+
+    results = search_once(primary)
+    if not results:
+        results = search_once(fallback)
+    if not results:
+        status = "no_usable_search_results" if searched else "search_skipped"
+        print(f"[SOURCE ONLY] {vulnerability['index_number']}: {status}", flush=True)
+        return source_only(vulnerability, status)
+
+    def assess(prompt, evidence):
+        enriched = call_gemma(prompt, {
+            "original_vulnerability": vulnerability,
+            "generated_summary": summary,
+            "search_results": evidence
+        })
+        # Preserve source IDs, evidence, CVSS and asset metadata.
+        for field in ("index_number", "steps_to_reproduce", "poc", "cvss_score",
+                      "source_id", "source_severity", "affected_asset", "port"):
+            if field in vulnerability:
+                enriched[field] = vulnerability[field]
+        allowed = {item["url"] for item in evidence}
+        links = enriched.get("reference_links", [])
+        enriched["reference_links"] = list(dict.fromkeys(
+            link for link in links if isinstance(link, str) and link in allowed
+        )) if isinstance(links, list) else []
+        return enriched
+
+    enriched = assess(ENRICHMENT_SYSTEM_PROMPT, results)
+    if not enriched["reference_links"]:
+        # A fallback is used only if separately approved, and at most once.
+        extra = search_once(fallback)
+        results = list({item["url"]: item for item in results + extra}.values())
+        enriched = assess(ENRICHMENT_SYSTEM_PROMPT + "\nCopy supporting URLs exactly from search_results; do not invent references.", results)
+    if not enriched["reference_links"]:
+        print(f"[SOURCE ONLY] {vulnerability['index_number']}: no verified reference URLs", flush=True)
+        return source_only(vulnerability, "no_supported_references")
+
+    enriched["enrichment_status"] = "internet_enriched"
+    return assess_standards(enriched, vulnerability, results)
 
 
 # ==========================================
@@ -357,11 +397,20 @@ def main(approval_callback=None):
     from threading import Lock
 
     approval_lock = Lock()
+    approved_queries = set()
+    rejected_queries = set()
+    prepared_summaries = {}
+    batch_decided = False
+    
 
     approval_seconds = []
 
     def safe_approval(query):
         with approval_lock:
+            if query in approved_queries:
+                return True
+            if query in rejected_queries or batch_decided:
+                return False
             start = time.perf_counter()
             try:
                 if approval_callback is not None:
@@ -382,7 +431,10 @@ def main(approval_callback=None):
 
         return enrich_one(
             vulnerability,
-            approval_callback=safe_approval
+            approval_callback=safe_approval,
+            prepared_summary=prepared_summaries.get(
+                int(vulnerability["index_number"])
+            )
         )
 
     pending = [
@@ -390,6 +442,68 @@ def main(approval_callback=None):
         for position, vulnerability in enumerate(vulnerabilities, 1)
         if int(vulnerability["index_number"]) not in completed_ids
     ]
+
+
+    if pending and approval_callback is None:
+        print("Preparing search queries...", flush=True)
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            summaries = list(pool.map(
+                generate_summary,
+                [v for _, v in pending]
+            ))
+
+        queries = []
+
+        for (_, vulnerability), summary in zip(pending, summaries):
+            prepared_summaries[int(vulnerability["index_number"])] = summary
+
+            for query in (
+                summary["search_query"],
+                fallback_search_query(summary)
+            ):
+                if query and query not in queries:
+                    queries.append(query)
+
+        print("\nBATCH SEARCH APPROVAL")
+        print("=" * 60)
+
+        for i, query in enumerate(queries, 1):
+            print(f"{i}. {query}")
+
+        print("\nReview every displayed query.")
+        print("Type all only if every query is safe.")
+        print("Otherwise enter approved numbers separated by commas, or none to skip external searches.")
+
+        print(
+            "BATCH_APPROVAL_REQUIRED=" + json.dumps(
+                queries, ensure_ascii=True
+            ),
+            flush=True
+        )
+
+        answer = input("Approval: ").strip().lower()
+
+        if answer == "all":
+            approved_queries.update(queries)
+        else:
+            numbers = {
+                int(x.strip()) for x in answer.split(",")
+                if x.strip().isdigit()
+            }
+
+            approved_queries.update(
+                q for i, q in enumerate(queries, 1)
+                if i in numbers
+            )
+
+        rejected_queries.update(set(queries) - approved_queries)
+        batch_decided = True
+
+        if not approved_queries:
+            print("[SKIP] No external queries approved. Continuing with source data.", flush=True)
+
+        print("Approved queries:", len(approved_queries))
 
     print("[PERFORMANCE] Enrichment workers: 3", flush=True)
 
@@ -414,7 +528,7 @@ def main(approval_callback=None):
                 enriched_records.append(enriched)
 
                 print("Vulnerability ID:", vulnerability_id)
-                print("[PASS] Enriched and stored in PostgreSQL")
+                print("[PASS] Finding processed and stored in PostgreSQL:", enriched.get("enrichment_status", "unknown"))
 
             except Exception as error:
                 failed_records.append({
@@ -520,7 +634,7 @@ def main(approval_callback=None):
             "enrichment_completed"
         )
 
-        print("[PASS] All vulnerabilities enriched")
+        print("[PASS] All vulnerabilities processed (including source-only findings)")
 
         print("[PASS] All vulnerabilities stored")
 

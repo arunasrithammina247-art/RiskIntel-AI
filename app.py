@@ -1,3 +1,4 @@
+import os
 import sys
 import uuid
 import subprocess
@@ -51,7 +52,10 @@ st.set_page_config(
 if "active_output_dir" not in st.session_state:
 
     st.session_state.active_output_dir = str(
-        ROOT / "outputs"
+        Path(os.getenv(
+            "RISK_OUTPUT_DIR",
+            str(ROOT / "outputs")
+        ))
     )
 
 OUTPUTS = Path(
@@ -548,7 +552,6 @@ with st.sidebar:
             "Report Analysis",
             "Vulnerability Explorer",
             "Remediation Priorities",
-            "Knowledge Graph",
             "Reports"
         ]
     )
@@ -586,7 +589,6 @@ with st.sidebar:
         st.write("Gemma 4 — AI analysis")
         st.write("Nomic — Embeddings")
         st.write("Qdrant — Vector storage")
-        st.write("Neo4j — Knowledge graph")
         st.write("SearXNG — External research")
         st.write("PostgreSQL — Structured storage")
 
@@ -1023,7 +1025,7 @@ elif page == "Report Analysis":
 
     uploaded_file = st.file_uploader(
         "Upload VAPT Report",
-        type=["pdf"],
+        type=["pdf", "json", "xlsx", "xls"],
         disabled=running
     )
 
@@ -1039,6 +1041,23 @@ elif page == "Report Analysis":
         disabled=running
     )
 
+    provider = st.selectbox(
+        "AI inference provider",
+        ["local", "gemini"],
+        format_func=lambda x: "Local Gemma 4" if x == "local"
+            else "Gemini Flash Lite (Cloud)",
+        disabled=running
+    )
+
+    cloud_approved = False
+
+    if provider == "gemini":
+        st.warning("Report data and business context will be sent to Gemini.")
+        cloud_approved = st.checkbox(
+            "I authorize cloud processing of this report",
+            disabled=running
+        )
+
     rag_mode = st.selectbox(
         "RAG graph processing mode", ["legacy", "packed"],
         format_func=lambda x: "Legacy (working configuration)" if x == "legacy" else "Packed (experimental benchmark)",
@@ -1046,17 +1065,21 @@ elif page == "Report Analysis":
         help="Packed mode can reduce extraction calls but changes some graph relationships and may overflow context. Legacy is the validated baseline."
     )
 
-    fresh_run = st.checkbox(
-        "Start fresh (ignore saved analysis)",
+    reuse_previous = st.checkbox(
+        "Resume or reuse a previous analysis (keeps previous search decisions)",
         value=False,
         disabled=running,
-        help="Normally the same PDF and business context reuse completed results or resume an interrupted run."
+        help="Leave unchecked for a new analysis and a new search approval. Reuse retains completed findings and prior external evidence."
     )
+    fresh_run = not reuse_previous
 
     if st.button(
         "Analyze Vulnerabilities",
         type="primary",
-        disabled=uploaded_file is None or running,
+        disabled=(
+            uploaded_file is None or running
+            or (provider == "gemini" and not cloud_approved)
+        ),
         use_container_width=True
     ):
 
@@ -1074,6 +1097,8 @@ elif page == "Report Analysis":
         st.session_state.pipeline_logs = []
         st.session_state.pipeline_queue = queue.Queue()
         st.session_state.pending_query = None
+        st.session_state.pending_batch = None
+        st.session_state.pop("approved_query_selection", None)
         st.session_state.new_output_dir = None
         st.session_state.results_loaded = False
         st.session_state.pipeline_reader_finished = False
@@ -1090,6 +1115,13 @@ elif page == "Report Analysis":
                 "--rag-mode", rag_mode
             ] + (["--fresh"] if fresh_run else []),
             cwd=str(ROOT),
+            env={
+                **os.environ,
+                "LLM_PROVIDER": provider,
+                "GEMINI_MODEL": "gemini-3.5-flash-lite",
+                "SEARXNG_TIMEOUT": "15",
+                "RISK_BATCH_APPROVAL": "1"
+            },
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -1141,7 +1173,17 @@ elif page == "Report Analysis":
 
             st.session_state.pipeline_logs.append(line)
 
-            if line.startswith("SEARCH_APPROVAL_REQUIRED="):
+            if line.startswith("BATCH_APPROVAL_REQUIRED="):
+                try:
+                    queries = json.loads(line.split("=", 1)[1])
+                    if isinstance(queries, list) and all(
+                        isinstance(q, str) for q in queries
+                    ):
+                        st.session_state.pending_batch = queries
+                except ValueError:
+                    st.warning("Invalid batch approval request.")
+
+            elif line.startswith("SEARCH_APPROVAL_REQUIRED="):
 
                 try:
                     query = json.loads(line.split("=", 1)[1])
@@ -1173,6 +1215,34 @@ elif page == "Report Analysis":
             help="Contains local report diagnostics; do not share confidential details."
         )
 
+        pending_batch = st.session_state.get("pending_batch")
+
+        if pending_batch and process.poll() is None:
+            st.warning("External search approval")
+            st.caption("Select only queries safe to send externally. Unselected queries will not be searched. Every finding will still be assessed.")
+
+            selected = st.multiselect(
+                "Select approved search queries",
+                options=list(range(len(pending_batch))),
+                format_func=lambda i: f"{i+1}. {pending_batch[i]}",
+                default=[],
+                key="approved_query_selection"
+            )
+
+            left, right = st.columns(2)
+            submit = left.button("Continue with selected queries", type="primary")
+            skip = right.button("Continue without internet search")
+
+            if submit or skip:
+                try:
+                    answer = "none" if skip else (",".join(str(i+1) for i in selected) or "none")
+                    process.stdin.write(answer + "\n")
+                    process.stdin.flush()
+                    st.session_state.pending_batch = None
+                    st.rerun()
+                except (OSError, ValueError):
+                    st.error("Backend connection unavailable.")
+
         pending_query = st.session_state.get("pending_query")
 
         if pending_query and process.poll() is None:
@@ -1203,7 +1273,7 @@ elif page == "Report Analysis":
 
             with col2:
 
-                if st.button("Reject Search"):
+                if st.button("Skip this search"):
 
                     try:
                         process.stdin.write("n\n")
@@ -1269,7 +1339,7 @@ elif page == "Report Analysis":
         else:
 
             st.error(
-                "Analysis stopped. Review the processing logs. Re-upload the same PDF and business context to resume. Use Start fresh only if a checkpoint is invalid."
+                "Analysis stopped. Review the processing logs. To resume, re-upload the same report and context and explicitly enable resume/reuse; completed search decisions will be retained."
             )
 
     st.divider()
@@ -1277,7 +1347,7 @@ elif page == "Report Analysis":
     st.subheader("How It Works")
 
     st.write("1. Extract vulnerabilities.")
-    st.write("2. Enrich findings with approved external searches.")
+    st.write("2. Optionally enrich findings with selected external searches; otherwise use original report data.")
     st.write("3. Calculate risk scores and rankings.")
     st.write("4. Generate PDF and JSON reports.")
 
@@ -1365,8 +1435,15 @@ elif page == "Vulnerability Explorer":
             ):
 
                 if enriched:
-
-                    st.success("Enrichment available")
+                    status = enriched.get("enrichment_status")
+                    if status == "search_skipped":
+                        st.info("External search skipped — original report data used")
+                    elif status in ("no_usable_search_results", "no_supported_references"):
+                        st.info("External evidence unavailable — original report data used")
+                    elif status == "internet_enriched":
+                        st.success("Internet enrichment available")
+                    else:
+                        st.info("Saved finding — enrichment status not recorded")
 
                 else:
 
@@ -1377,8 +1454,8 @@ elif page == "Vulnerability Explorer":
                 a, b, c = st.columns(3)
 
                 a.metric(
-                    "Original CVSS",
-                    cvss if cvss is not None else "N/A"
+                    "CVSS (source or estimated)",
+                    item.get("cvss_score") if item.get("cvss_score") is not None else "Review needed"
                 )
 
                 b.metric(
@@ -1405,6 +1482,14 @@ elif page == "Vulnerability Explorer":
                         "Preliminary CVSS classification"
                     )
 
+                st.caption(item.get("cvss_origin", "Legacy assessment"))
+                if item.get("cvss_vector"):
+                    st.code(item["cvss_vector"], language=None)
+                st.write("CVSS rationale:", item.get("cvss_rationale", "Not recorded"))
+                st.subheader("Business Impact Analysis")
+                st.caption(item.get("business_analysis_basis", "Legacy assessment"))
+                for label, value in item.get("business_analysis", {}).items():
+                    st.write(label.replace("_", " ").title() + ":", value)
                 render_html("### Classification")
 
                 st.write(
@@ -1719,43 +1804,6 @@ elif page == "Remediation Priorities":
             "Risk scores use the proposed POC "
             "methodology and require analyst review."
         )
-
-
-# ==================================================
-# KNOWLEDGE GRAPH
-# ==================================================
-
-elif page == "Knowledge Graph":
-
-    st.title("Vulnerability Knowledge Graph")
-
-    st.caption(
-        "Explore relationships between vulnerabilities, "
-        "weaknesses and security concepts."
-    )
-
-    render_html("""
-    <div class="hero">
-
-        <div class="hero-title"
-             style="font-size:30px;">
-            Connected Security Intelligence
-        </div>
-
-        <div class="hero-description">
-            Neo4j stores relationships extracted during
-            RAG-Anything document processing, supporting
-            the exploration of connected security findings.
-        </div>
-
-    </div>
-    """, unsafe_allow_html=True)
-
-    from scripts.graph_view import render_graph
-
-    render_graph(ROOT, OUTPUTS)
-
-    st.link_button("Open Neo4j Browser (optional)", "http://localhost:7474", use_container_width=True)
 
 
 # ==================================================

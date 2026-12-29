@@ -2,6 +2,7 @@
 import json
 import re
 import html
+from finding_groups import detect_finding_groups
 
 from pathlib import Path
 
@@ -13,7 +14,7 @@ from pipeline_config import ROOT, OUTPUTS, PARSED_DIR
 
 # STEP 1: Read source CVSS and CWE values
 
-def read_source_metadata():
+def read_source_metadata(include_discovery=False):
 
     files = list(
         PARSED_DIR.rglob(
@@ -103,6 +104,126 @@ def read_source_metadata():
 
         metadata[index] = record
 
+
+    # GROUPED_SOURCE_VERIFICATION
+    if not metadata:
+        groups = detect_finding_groups(content)
+
+        for index, group in groups.items():
+
+            metadata[index] = {
+                "cvss_score": None,
+                "cwe_id": None,
+                "source_page": group["pages"][0],
+                "source_pages": group["pages"],
+                "source_title": group["title"],
+                "verification_mode": "numbered_heading"
+            }
+
+        if metadata:
+            print(
+                "[CONFIG] Numbered-heading source verification:",
+                len(metadata),
+                "findings"
+            )
+
+
+    # UNIVERSAL_SOURCE_VERIFICATION
+    if not metadata and include_discovery:
+
+        import hashlib
+
+        manifest = OUTPUTS / "discovery_manifest.json"
+
+        if manifest.exists():
+
+            saved = json.loads(
+                manifest.read_text(encoding="utf-8")
+            )
+
+            fingerprint = hashlib.sha256(
+                json.dumps(
+                    content,
+                    sort_keys=True,
+                    ensure_ascii=False
+                ).encode("utf-8")
+            ).hexdigest()
+
+            if saved.get("source_hash") != fingerprint:
+                raise ValueError("Discovery source hash mismatch")
+
+            groups = saved["groups"]
+            previous_end = -1
+
+            def normalize(value):
+                return " ".join(str(value).split()).casefold()
+
+            for number, (index, group) in enumerate(
+                sorted(groups.items()), start=1
+            ):
+
+                if index != str(number).zfill(3):
+                    raise ValueError("Invalid internal finding ID")
+
+                start = group["start_block"]
+                end = group["end_block"]
+
+                if (
+                    type(start) is not int
+                    or type(end) is not int
+                    or not 0 <= start <= end < len(content)
+                    or start <= previous_end
+                ):
+                    raise ValueError("Invalid finding boundaries")
+
+                selected = content[start:end + 1]
+
+                if selected != group["blocks"]:
+                    raise ValueError("Source blocks mismatch")
+
+                text = normalize(" ".join(
+                    str(block.get(key, ""))
+                    for block in selected
+                    for key in (
+                        "text",
+                        "table_body",
+                        "table_caption",
+                        "img_caption",
+                        "img_footnote"
+                    )
+                ))
+
+                evidence = normalize(group["evidence_quote"])
+                title = normalize(group["title"])
+
+                if not evidence or evidence not in text:
+                    raise ValueError("Source evidence mismatch")
+
+                if not title or title not in text:
+                    raise ValueError("Source title mismatch")
+
+                pages = sorted({
+                    block.get("page_idx", 0) + 1
+                    for block in selected
+                })
+
+                metadata[index] = {
+                    "cvss_score": None,
+                    "cwe_id": None,
+                    "source_page": pages[0],
+                    "source_pages": pages,
+                    "source_title": group["title"],
+                    "verification_mode": "universal"
+                }
+
+                previous_end = end
+
+            print(
+                "[CONFIG] Universal source verification:",
+                len(metadata),
+                "findings"
+            )
+
     return metadata
 
 
@@ -133,7 +254,7 @@ def main():
 
     vulnerabilities = data["vulnerabilities"]
 
-    metadata = read_source_metadata()
+    metadata = read_source_metadata(include_discovery=True)
 
     print("=" * 55)
     print("FINAL EXTRACTION VERIFICATION")
@@ -160,6 +281,15 @@ def main():
     if len(extracted_indexes) != len(vulnerabilities):
         raise ValueError("Duplicate finding IDs")
     failed_pages = set(data.get("failed_pages", []))
+
+    if failed_pages and any(
+        item.get("verification_mode") in ("numbered_heading", "universal")
+        for item in metadata.values()
+    ):
+        raise ValueError(
+            "Incomplete grouped extraction; retry required"
+        )
+
     if failed_pages:
         source_pages = {item["source_page"] for item in metadata.values()}
         if failed_pages & source_pages:
@@ -202,6 +332,16 @@ def main():
         item["index_number"] = index
 
         source = metadata[index]
+
+        if source.get("verification_mode") in ("numbered_heading", "universal"):
+
+            if item.get("title") != source["source_title"]:
+                raise ValueError(
+                    f"Source title mismatch: {index}"
+                )
+
+            continue
+
 
         old_score = item.get("cvss_score")
 
@@ -299,7 +439,14 @@ def main():
 
     print("[PASS] Source finding indexes matched")
 
-    print("[PASS] Source CVSS values verified")
+    if any(
+        item.get("verification_mode") in ("numbered_heading", "universal")
+        for item in metadata.values()
+    ):
+        print("[PASS] Source finding titles verified")
+        print("[INFO] Grouped CVSS/CWE values require field-level review")
+    else:
+        print("[PASS] Source CVSS values verified")
 
     print("[PASS] JSON structure validated")
 
